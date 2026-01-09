@@ -1,0 +1,1714 @@
+import os
+import cv2
+import json
+import numpy as np
+import asyncio
+import threading
+import time
+import queue
+import logging
+from dataclasses import dataclass, field
+from typing import Dict, List, Any, Optional, Tuple, Callable
+from enum import Enum
+import mediapipe as mp
+from datetime import datetime
+import openai
+import pygame
+from PIL import Image, ImageDraw, ImageFont
+import textwrap
+from collections import deque
+import speech_recognition as sr
+import pyttsx3
+import pyaudio
+import wave
+from scipy.spatial import distance as dist
+
+# ====================== 配置管理 ======================
+
+class Config:
+    """配置管理"""
+    
+    @staticmethod
+    def load_config():
+        """加载配置"""
+        return {
+            "openai": {
+                "api_key": os.getenv("OPENAI_API_KEY", ""),
+                "model": "gpt-4o-mini",
+                "temperature": 0.7,
+                "max_tokens": 1000
+            },
+            "camera": {
+                "index": 0,  # 摄像头索引
+                "width": 1280,
+                "height": 720,
+                "fps": 30
+            },
+            "display": {
+                "width": 1920,
+                "height": 1080,
+                "fullscreen": False,
+                "font_size": 24,
+                "ar_overlay_opacity": 0.7
+            },
+            "motion_tracking": {
+                "hand_detection_confidence": 0.7,
+                "pose_detection_confidence": 0.7,
+                "face_detection_confidence": 0.7,
+                "max_num_hands": 2,
+                "max_num_faces": 1
+            },
+            "audio": {
+                "speech_recognition_language": "zh-CN",
+                "voice_speed": 180,
+                "voice_volume": 1.0
+            },
+            "system": {
+                "fps_limit": 30,
+                "log_level": "INFO",
+                "save_logs": True
+            }
+        }
+
+# ====================== 基础数据类型 ======================
+
+class GestureType(Enum):
+    """手势类型"""
+    NONE = "none"
+    OPEN_PALM = "open_palm"
+    CLOSED_FIST = "closed_fist"
+    THUMBS_UP = "thumbs_up"
+    THUMBS_DOWN = "thumbs_down"
+    POINTING = "pointing"
+    PEACE = "peace"
+    OK = "ok"
+    PINCH = "pinch"
+    SWIPE_LEFT = "swipe_left"
+    SWIPE_RIGHT = "swipe_right"
+    SWIPE_UP = "swipe_up"
+    SWIPE_DOWN = "swipe_down"
+
+class EyeGazeDirection(Enum):
+    """视线方向"""
+    CENTER = "center"
+    LEFT = "left"
+    RIGHT = "right"
+    UP = "up"
+    DOWN = "down"
+
+class ARContentType(Enum):
+    """AR内容类型"""
+    TEXT = "text"
+    IMAGE = "image"
+    VIDEO = "video"
+    OBJECT_3D = "3d_object"
+    INFO_CARD = "info_card"
+    NOTIFICATION = "notification"
+    MENU = "menu"
+
+@dataclass
+class ARContent:
+    """AR内容"""
+    id: str
+    type: ARContentType
+    position: Tuple[int, int]  # (x, y)
+    size: Tuple[int, int]  # (width, height)
+    content: Any
+    metadata: Dict[str, Any] = field(default_factory=dict)
+    created_at: float = field(default_factory=time.time)
+    duration: Optional[float] = None  # 显示时长（秒），None为永久显示
+    interactive: bool = False
+
+@dataclass
+class DetectedObject:
+    """检测到的物体"""
+    label: str
+    confidence: float
+    bbox: Tuple[int, int, int, int]  # (x1, y1, x2, y2)
+    position_3d: Optional[Tuple[float, float, float]] = None  # 3D位置（如果可用）
+
+@dataclass
+class HandGesture:
+    """手势识别结果"""
+    hand_type: str  # "left" 或 "right"
+    gesture: GestureType
+    landmarks: List[Tuple[int, int]]  # 21个关键点
+    confidence: float
+    position_3d: Optional[Tuple[float, float, float]] = None
+
+@dataclass
+class EyeGaze:
+    """视线追踪结果"""
+    direction: EyeGazeDirection
+    gaze_point: Tuple[int, int]  # 注视点坐标
+    confidence: float
+
+# ====================== 计算机视觉模块 ======================
+
+class ComputerVision:
+    """计算机视觉模块"""
+    
+    def __init__(self, config: Dict[str, Any]):
+        self.config = config
+        self.logger = logging.getLogger("CV")
+        
+        # 初始化MediaPipe
+        self.mp_hands = mp.solutions.hands
+        self.mp_pose = mp.solutions.pose
+        self.mp_face_mesh = mp.solutions.face_mesh
+        self.mp_drawing = mp.solutions.drawing_utils
+        
+        # 创建检测器
+        self.hands_detector = self.mp_hands.Hands(
+            static_image_mode=False,
+            max_num_hands=config["motion_tracking"]["max_num_hands"],
+            min_detection_confidence=config["motion_tracking"]["hand_detection_confidence"],
+            min_tracking_confidence=0.5
+        )
+        
+        self.pose_detector = self.mp_pose.Pose(
+            static_image_mode=False,
+            model_complexity=1,
+            min_detection_confidence=config["motion_tracking"]["pose_detection_confidence"],
+            min_tracking_confidence=0.5
+        )
+        
+        self.face_detector = self.mp_face_mesh.FaceMesh(
+            static_image_mode=False,
+            max_num_faces=config["motion_tracking"]["max_num_faces"],
+            min_detection_confidence=config["motion_tracking"]["face_detection_confidence"],
+            min_tracking_confidence=0.5
+        )
+        
+        # 加载物体检测模型（这里使用COCO预训练模型）
+        try:
+            self.object_detector = cv2.dnn.readNetFromDarknet(
+                'yolov3.cfg', 
+                'yolov3.weights'
+            ) if os.path.exists('yolov3.weights') else None
+            self.object_classes = []
+            if os.path.exists('coco.names'):
+                with open('coco.names', 'r') as f:
+                    self.object_classes = [line.strip() for line in f.readlines()]
+        except:
+            self.object_detector = None
+            self.object_classes = []
+            self.logger.warning("物体检测模型未找到，使用简单颜色检测")
+    
+    def detect_hands(self, frame: np.ndarray) -> List[HandGesture]:
+        """检测手势"""
+        if frame is None:
+            return []
+        
+        # 转换颜色空间
+        rgb_frame = cv2.cvtColor(frame, cv2.COLOR_BGR2RGB)
+        
+        # 检测手势
+        results = self.hands_detector.process(rgb_frame)
+        
+        gestures = []
+        if results.multi_hand_landmarks and results.multi_handedness:
+            for hand_idx, hand_landmarks in enumerate(results.multi_hand_landmarks):
+                # 获取手类型（左手/右手）
+                hand_type = results.multi_handedness[hand_idx].classification[0].label.lower()
+                
+                # 提取关键点坐标
+                h, w = frame.shape[:2]
+                landmarks = []
+                for lm in hand_landmarks.landmark:
+                    x, y = int(lm.x * w), int(lm.y * h)
+                    landmarks.append((x, y))
+                
+                # 识别手势
+                gesture = self._recognize_gesture(landmarks)
+                
+                # 估算3D位置（简化的中心点）
+                if landmarks:
+                    center_x = sum([p[0] for p in landmarks]) / len(landmarks)
+                    center_y = sum([p[1] for p in landmarks]) / len(landmarks)
+                    # 使用深度信息（这里简化处理，实际应用中需要深度摄像头）
+                    position_3d = (float(center_x), float(center_y), 0.5)
+                else:
+                    position_3d = None
+                
+                gestures.append(HandGesture(
+                    hand_type=hand_type,
+                    gesture=gesture,
+                    landmarks=landmarks,
+                    confidence=0.8,
+                    position_3d=position_3d
+                ))
+        
+        return gestures
+    
+    def _recognize_gesture(self, landmarks: List[Tuple[int, int]]) -> GestureType:
+        """识别具体手势"""
+        if len(landmarks) < 21:
+            return GestureType.NONE
+        
+        # 提取关键点
+        thumb_tip = landmarks[4]
+        index_tip = landmarks[8]
+        middle_tip = landmarks[12]
+        ring_tip = landmarks[16]
+        pinky_tip = landmarks[20]
+        wrist = landmarks[0]
+        
+        # 计算指尖到手腕的距离
+        distances = []
+        for tip in [thumb_tip, index_tip, middle_tip, ring_tip, pinky_tip]:
+            distances.append(dist.euclidean(tip, wrist))
+        
+        # 手势识别逻辑
+        avg_distance = np.mean(distances)
+        
+        # 握拳检测：所有指尖靠近手腕
+        if avg_distance < 50:
+            return GestureType.CLOSED_FIST
+        
+        # 张开手掌检测：所有指尖远离手腕
+        elif avg_distance > 100:
+            # 检查是否是大拇指竖起来
+            thumb_up = thumb_tip[1] < wrist[1] - 50
+            if thumb_up:
+                return GestureType.THUMBS_UP
+            
+            # 检查OK手势（拇指和食指靠近）
+            thumb_index_dist = dist.euclidean(thumb_tip, index_tip)
+            if thumb_index_dist < 30:
+                return GestureType.OK
+            
+            # 检查捏合手势
+            if thumb_index_dist < 50:
+                return GestureType.PINCH
+            
+            return GestureType.OPEN_PALM
+        
+        # 指向手势：只有食指伸出
+        index_distance = distances[1]
+        other_distances = distances[0:1] + distances[2:]
+        if index_distance > 80 and all(d < 60 for d in other_distances):
+            return GestureType.POINTING
+        
+        return GestureType.NONE
+    
+    def detect_pose(self, frame: np.ndarray) -> Dict[str, Any]:
+        """检测身体姿态"""
+        if frame is None:
+            return {}
+        
+        rgb_frame = cv2.cvtColor(frame, cv2.COLOR_BGR2RGB)
+        results = self.pose_detector.process(rgb_frame)
+        
+        if not results.pose_landmarks:
+            return {}
+        
+        # 提取关键点
+        h, w = frame.shape[:2]
+        landmarks = {}
+        
+        for idx, lm in enumerate(results.pose_landmarks.landmark):
+            landmarks[idx] = (int(lm.x * w), int(lm.y * h))
+        
+        # 计算姿态信息
+        pose_info = {
+            "landmarks": landmarks,
+            "body_angle": self._calculate_body_angle(landmarks),
+            "is_sitting": self._detect_sitting_pose(landmarks),
+            "is_walking": self._detect_walking_pose(landmarks),
+            "head_position": landmarks.get(0)  # 鼻子位置作为头部位置
+        }
+        
+        return pose_info
+    
+    def _calculate_body_angle(self, landmarks: Dict[int, Tuple[int, int]]) -> float:
+        """计算身体倾斜角度"""
+        if 11 in landmarks and 12 in landmarks:  # 左右肩膀
+            left_shoulder = landmarks[11]
+            right_shoulder = landmarks[12]
+            
+            dx = right_shoulder[0] - left_shoulder[0]
+            dy = right_shoulder[1] - left_shoulder[1]
+            
+            angle = np.degrees(np.arctan2(dy, dx))
+            return angle
+        
+        return 0.0
+    
+    def _detect_sitting_pose(self, landmarks: Dict[int, Tuple[int, int]]) -> bool:
+        """检测坐姿"""
+        # 简化的坐姿检测：膝盖位置低于臀部
+        if 23 in landmarks and 24 in landmarks and 25 in landmarks and 26 in landmarks:
+            left_hip = landmarks[23][1]
+            right_hip = landmarks[24][1]
+            left_knee = landmarks[25][1]
+            right_knee = landmarks[26][1]
+            
+            avg_hip = (left_hip + right_hip) / 2
+            avg_knee = (left_knee + right_knee) / 2
+            
+            return avg_knee > avg_hip
+        
+        return False
+    
+    def _detect_walking_pose(self, landmarks: Dict[int, Tuple[int, int]]) -> bool:
+        """检测行走姿态"""
+        # 简化的行走检测：手臂摆动
+        if 11 in landmarks and 12 in landmarks and 15 in landmarks and 16 in landmarks:
+            left_shoulder = landmarks[11]
+            right_shoulder = landmarks[12]
+            left_wrist = landmarks[15]
+            right_wrist = landmarks[16]
+            
+            # 计算手臂相对肩膀的位置
+            left_arm_swing = abs(left_wrist[1] - left_shoulder[1])
+            right_arm_swing = abs(right_wrist[1] - right_shoulder[1])
+            
+            # 如果手臂摆动较大，可能是在行走
+            return left_arm_swing > 30 or right_arm_swing > 30
+        
+        return False
+    
+    def detect_objects(self, frame: np.ndarray) -> List[DetectedObject]:
+        """检测物体"""
+        objects = []
+        
+        if self.object_detector is not None and self.object_classes:
+            # 使用YOLO检测
+            blob = cv2.dnn.blobFromImage(frame, 1/255.0, (416, 416), swapRB=True, crop=False)
+            self.object_detector.setInput(blob)
+            outputs = self.object_detector.forward(self._get_output_layers())
+            
+            h, w = frame.shape[:2]
+            for output in outputs:
+                for detection in output:
+                    scores = detection[5:]
+                    class_id = np.argmax(scores)
+                    confidence = scores[class_id]
+                    
+                    if confidence > 0.5:
+                        center_x = int(detection[0] * w)
+                        center_y = int(detection[1] * h)
+                        width = int(detection[2] * w)
+                        height = int(detection[3] * h)
+                        
+                        x1 = int(center_x - width / 2)
+                        y1 = int(center_y - height / 2)
+                        
+                        objects.append(DetectedObject(
+                            label=self.object_classes[class_id],
+                            confidence=float(confidence),
+                            bbox=(x1, y1, x1 + width, y1 + height)
+                        ))
+        else:
+            # 简单的颜色检测（演示用）
+            # 检测红色物体
+            hsv = cv2.cvtColor(frame, cv2.COLOR_BGR2HSV)
+            
+            # 红色范围1
+            lower_red1 = np.array([0, 120, 70])
+            upper_red1 = np.array([10, 255, 255])
+            mask1 = cv2.inRange(hsv, lower_red1, upper_red1)
+            
+            # 红色范围2
+            lower_red2 = np.array([170, 120, 70])
+            upper_red2 = np.array([180, 255, 255])
+            mask2 = cv2.inRange(hsv, lower_red2, upper_red2)
+            
+            mask = mask1 + mask2
+            
+            contours, _ = cv2.findContours(mask, cv2.RETR_EXTERNAL, cv2.CHAIN_APPROX_SIMPLE)
+            
+            for contour in contours:
+                if cv2.contourArea(contour) > 500:
+                    x, y, w, h = cv2.boundingRect(contour)
+                    objects.append(DetectedObject(
+                        label="red_object",
+                        confidence=0.7,
+                        bbox=(x, y, x + w, y + h)
+                    ))
+        
+        return objects
+    
+    def _get_output_layers(self) -> List[str]:
+        """获取YOLO输出层"""
+        layer_names = self.object_detector.getLayerNames()
+        return [layer_names[i - 1] for i in self.object_detector.getUnconnectedOutLayers()]
+    
+    def track_eye_gaze(self, frame: np.ndarray) -> Optional[EyeGaze]:
+        """追踪视线"""
+        if frame is None:
+            return None
+        
+        rgb_frame = cv2.cvtColor(frame, cv2.COLOR_BGR2RGB)
+        results = self.face_detector.process(rgb_frame)
+        
+        if not results.multi_face_landmarks:
+            return None
+        
+        h, w = frame.shape[:2]
+        
+        for face_landmarks in results.multi_face_landmarks:
+            # 获取左眼和右眼的关键点
+            # MediaPipe Face Mesh索引：左眼[33, 133]，右眼[362, 263]
+            left_eye_points = []
+            right_eye_points = []
+            
+            for idx in [33, 133, 157, 158, 159, 160, 161, 173]:
+                lm = face_landmarks.landmark[idx]
+                left_eye_points.append((int(lm.x * w), int(lm.y * h)))
+            
+            for idx in [362, 263, 384, 385, 386, 387, 388, 466]:
+                lm = face_landmarks.landmark[idx]
+                right_eye_points.append((int(lm.x * w), int(lm.y * h)))
+            
+            # 计算眼睛中心
+            left_eye_center = np.mean(left_eye_points, axis=0)
+            right_eye_center = np.mean(right_eye_points, axis=0)
+            
+            # 简化的视线估计：基于头部方向
+            # 实际应用中需要更复杂的算法
+            gaze_point = ((left_eye_center + right_eye_center) / 2).astype(int)
+            
+            # 判断视线方向
+            screen_center = (w // 2, h // 2)
+            dx = gaze_point[0] - screen_center[0]
+            dy = gaze_point[1] - screen_center[1]
+            
+            direction = EyeGazeDirection.CENTER
+            if abs(dx) > 100:
+                direction = EyeGazeDirection.LEFT if dx < 0 else EyeGazeDirection.RIGHT
+            elif abs(dy) > 80:
+                direction = EyeGazeDirection.UP if dy < 0 else EyeGazeDirection.DOWN
+            
+            return EyeGaze(
+                direction=direction,
+                gaze_point=tuple(gaze_point),
+                confidence=0.6
+            )
+        
+        return None
+    
+    def release(self):
+        """释放资源"""
+        self.hands_detector.close()
+        self.pose_detector.close()
+        self.face_detector.close()
+
+# ====================== AR显示模块 ======================
+
+class ARDisplay:
+    """AR显示模块"""
+    
+    def __init__(self, config: Dict[str, Any]):
+        self.config = config
+        self.display_config = config["display"]
+        self.logger = logging.getLogger("ARDisplay")
+        
+        # 初始化Pygame
+        pygame.init()
+        
+        # 创建显示窗口
+        if self.display_config["fullscreen"]:
+            self.screen = pygame.display.set_mode(
+                (self.display_config["width"], self.display_config["height"]),
+                pygame.FULLSCREEN
+            )
+        else:
+            self.screen = pygame.display.set_mode(
+                (self.display_config["width"], self.display_config["height"])
+            )
+        
+        pygame.display.set_caption("AI Glasses AR Display")
+        
+        # 加载字体
+        try:
+            self.font = pygame.font.Font(None, self.display_config["font_size"])
+            self.title_font = pygame.font.Font(None, self.display_config["font_size"] + 10)
+        except:
+            self.font = pygame.font.SysFont('arial', self.display_config["font_size"])
+            self.title_font = pygame.font.SysFont('arial', self.display_config["font_size"] + 10)
+        
+        # AR内容列表
+        self.ar_contents: List[ARContent] = []
+        
+        # 加载图标和资源
+        self.icons = self._load_icons()
+        
+        # 摄像头帧缓冲区
+        self.camera_frame = None
+        self.camera_lock = threading.Lock()
+        
+        # 是否运行
+        self.running = False
+        self.display_thread = None
+    
+    def _load_icons(self) -> Dict[str, pygame.Surface]:
+        """加载图标"""
+        icons = {}
+        
+        # 创建一些基本图标（在实际应用中，应该从文件加载）
+        icon_size = (32, 32)
+        
+        # 通知图标
+        notification_icon = pygame.Surface(icon_size, pygame.SRCALPHA)
+        pygame.draw.circle(notification_icon, (255, 50, 50), (16, 16), 14)
+        pygame.draw.circle(notification_icon, (255, 255, 255), (16, 16), 10)
+        icons["notification"] = notification_icon
+        
+        # 信息图标
+        info_icon = pygame.Surface(icon_size, pygame.SRCALPHA)
+        pygame.draw.circle(info_icon, (50, 150, 255), (16, 16), 14)
+        pygame.draw.polygon(info_icon, (255, 255, 255), [(16, 10), (12, 22), (20, 22)])
+        icons["info"] = info_icon
+        
+        # 警告图标
+        warning_icon = pygame.Surface(icon_size, pygame.SRCALPHA)
+        pygame.draw.polygon(warning_icon, (255, 200, 50), [(16, 6), (6, 26), (26, 26)])
+        pygame.draw.polygon(warning_icon, (0, 0, 0), [(16, 10), (12, 22), (20, 22)])
+        icons["warning"] = warning_icon
+        
+        # 成功图标
+        success_icon = pygame.Surface(icon_size, pygame.SRCALPHA)
+        pygame.draw.circle(success_icon, (50, 200, 50), (16, 16), 14)
+        pygame.draw.polygon(success_icon, (255, 255, 255), [(10, 16), (14, 20), (22, 12), (20, 10), (14, 16), (12, 14)])
+        icons["success"] = success_icon
+        
+        return icons
+    
+    def add_content(self, content: ARContent):
+        """添加AR内容"""
+        self.ar_contents.append(content)
+    
+    def remove_content(self, content_id: str):
+        """移除AR内容"""
+        self.ar_contents = [c for c in self.ar_contents if c.id != content_id]
+    
+    def clear_content(self):
+        """清空所有AR内容"""
+        self.ar_contents.clear()
+    
+    def update_camera_frame(self, frame: np.ndarray):
+        """更新摄像头帧"""
+        with self.camera_lock:
+            self.camera_frame = frame
+    
+    def _draw_camera_background(self):
+        """绘制摄像头背景"""
+        with self.camera_lock:
+            if self.camera_frame is not None:
+                # 调整摄像头帧大小以适应显示
+                frame = cv2.resize(self.camera_frame, 
+                                 (self.display_config["width"], 
+                                  self.display_config["height"]))
+                
+                # 转换颜色空间（BGR到RGB）
+                frame_rgb = cv2.cvtColor(frame, cv2.COLOR_BGR2RGB)
+                
+                # 转换为Pygame表面
+                frame_surface = pygame.surfarray.make_surface(frame_rgb.swapaxes(0, 1))
+                
+                # 绘制摄像头帧
+                self.screen.blit(frame_surface, (0, 0))
+    
+    def _draw_ar_content(self):
+        """绘制AR内容"""
+        current_time = time.time()
+        
+        # 移除过期的内容
+        self.ar_contents = [
+            c for c in self.ar_contents 
+            if c.duration is None or (current_time - c.created_at) < c.duration
+        ]
+        
+        # 绘制所有内容
+        for content in self.ar_contents:
+            if content.type == ARContentType.TEXT:
+                self._draw_text(content)
+            elif content.type == ARContentType.INFO_CARD:
+                self._draw_info_card(content)
+            elif content.type == ARContentType.NOTIFICATION:
+                self._draw_notification(content)
+            elif content.type == ARContentType.MENU:
+                self._draw_menu(content)
+    
+    def _draw_text(self, content: ARContent):
+        """绘制文本"""
+        text_surface = self.font.render(str(content.content), True, (255, 255, 255))
+        
+        # 添加半透明背景
+        bg_rect = pygame.Rect(
+            content.position[0] - 5,
+            content.position[1] - 5,
+            text_surface.get_width() + 10,
+            text_surface.get_height() + 10
+        )
+        
+        overlay = pygame.Surface((bg_rect.width, bg_rect.height), pygame.SRCALPHA)
+        overlay.fill((0, 0, 0, int(255 * self.display_config["ar_overlay_opacity"])))
+        self.screen.blit(overlay, bg_rect)
+        
+        # 绘制文本
+        self.screen.blit(text_surface, content.position)
+    
+    def _draw_info_card(self, content: ARContent):
+        """绘制信息卡片"""
+        x, y = content.position
+        width, height = content.size
+        
+        # 绘制卡片背景
+        card_surface = pygame.Surface((width, height), pygame.SRCALPHA)
+        card_surface.fill((0, 0, 0, int(200 * self.display_config["ar_overlay_opacity"])))
+        
+        # 绘制边框
+        pygame.draw.rect(card_surface, (50, 150, 255), (0, 0, width, height), 2)
+        
+        # 绘制标题
+        if "title" in content.metadata:
+            title_surface = self.title_font.render(
+                content.metadata["title"], 
+                True, 
+                (255, 255, 255)
+            )
+            card_surface.blit(title_surface, (10, 10))
+        
+        # 绘制内容
+        if isinstance(content.content, str):
+            # 文本内容
+            lines = textwrap.wrap(content.content, width=40)
+            line_height = self.font.get_linesize()
+            
+            for i, line in enumerate(lines):
+                text_surface = self.font.render(line, True, (255, 255, 255))
+                card_surface.blit(text_surface, (10, 50 + i * line_height))
+        
+        # 绘制到屏幕
+        self.screen.blit(card_surface, (x, y))
+    
+    def _draw_notification(self, content: ARContent):
+        """绘制通知"""
+        x, y = content.position
+        width, height = content.size
+        
+        # 绘制通知背景
+        notification_surface = pygame.Surface((width, height), pygame.SRCALPHA)
+        
+        # 根据类型选择颜色
+        if content.metadata.get("type") == "warning":
+            color = (255, 200, 50, 200)
+        elif content.metadata.get("type") == "error":
+            color = (255, 50, 50, 200)
+        elif content.metadata.get("type") == "success":
+            color = (50, 200, 50, 200)
+        else:
+            color = (50, 150, 255, 200)
+        
+        notification_surface.fill(color)
+        
+        # 绘制图标
+        icon_type = content.metadata.get("icon", "info")
+        if icon_type in self.icons:
+            icon_surface = self.icons[icon_type]
+            notification_surface.blit(icon_surface, (10, (height - 32) // 2))
+        
+        # 绘制文本
+        text_surface = self.font.render(str(content.content), True, (255, 255, 255))
+        notification_surface.blit(text_surface, (50, (height - text_surface.get_height()) // 2))
+        
+        # 绘制到屏幕
+        self.screen.blit(notification_surface, (x, y))
+    
+    def _draw_menu(self, content: ARContent):
+        """绘制菜单"""
+        x, y = content.position
+        width, height = content.size
+        
+        # 绘制菜单背景
+        menu_surface = pygame.Surface((width, height), pygame.SRCALPHA)
+        menu_surface.fill((0, 0, 0, int(220 * self.display_config["ar_overlay_opacity"])))
+        
+        # 绘制边框
+        pygame.draw.rect(menu_surface, (100, 100, 100), (0, 0, width, height), 1)
+        
+        # 绘制菜单项
+        if isinstance(content.content, list):
+            item_height = height // len(content.content)
+            
+            for i, item in enumerate(content.content):
+                item_rect = pygame.Rect(0, i * item_height, width, item_height)
+                
+                # 高亮选中的项
+                if content.metadata.get("selected") == i:
+                    pygame.draw.rect(menu_surface, (50, 150, 255, 100), item_rect)
+                
+                # 绘制分隔线
+                if i > 0:
+                    pygame.draw.line(menu_surface, (100, 100, 100), 
+                                   (0, i * item_height), 
+                                   (width, i * item_height))
+                
+                # 绘制文本
+                text_surface = self.font.render(str(item), True, (255, 255, 255))
+                menu_surface.blit(text_surface, (10, i * item_height + 10))
+        
+        # 绘制到屏幕
+        self.screen.blit(menu_surface, (x, y))
+    
+    def _draw_hand_landmarks(self, gestures: List[HandGesture]):
+        """绘制手部关键点"""
+        for gesture in gestures:
+            # 绘制关键点
+            for landmark in gesture.landmarks:
+                pygame.draw.circle(self.screen, (0, 255, 0), landmark, 5)
+            
+            # 绘制手势标签
+            if gesture.gesture != GestureType.NONE:
+                text_surface = self.font.render(
+                    f"{gesture.hand_type}: {gesture.gesture.value}", 
+                    True, 
+                    (255, 255, 255)
+                )
+                
+                # 显示在手部位置
+                if gesture.landmarks:
+                    center_x = sum([p[0] for p in gesture.landmarks]) / len(gesture.landmarks)
+                    center_y = sum([p[1] for p in gesture.landmarks]) / len(gesture.landmarks)
+                    
+                    # 添加背景
+                    bg_rect = pygame.Rect(
+                        center_x - 5,
+                        center_y - 30,
+                        text_surface.get_width() + 10,
+                        text_surface.get_height() + 10
+                    )
+                    
+                    overlay = pygame.Surface((bg_rect.width, bg_rect.height), pygame.SRCALPHA)
+                    overlay.fill((0, 0, 0, 150))
+                    self.screen.blit(overlay, bg_rect)
+                    
+                    self.screen.blit(text_surface, (center_x, center_y - 25))
+    
+    def _draw_object_boxes(self, objects: List[DetectedObject]):
+        """绘制物体检测框"""
+        for obj in objects:
+            x1, y1, x2, y2 = obj.bbox
+            
+            # 绘制矩形框
+            pygame.draw.rect(self.screen, (255, 0, 0), (x1, y1, x2-x1, y2-y1), 2)
+            
+            # 绘制标签
+            label = f"{obj.label}: {obj.confidence:.2f}"
+            text_surface = self.font.render(label, True, (255, 255, 255))
+            
+            # 添加背景
+            bg_rect = pygame.Rect(x1, y1 - 25, text_surface.get_width() + 10, 25)
+            overlay = pygame.Surface((bg_rect.width, bg_rect.height), pygame.SRCALPHA)
+            overlay.fill((0, 0, 0, 150))
+            self.screen.blit(overlay, bg_rect)
+            
+            self.screen.blit(text_surface, (x1 + 5, y1 - 20))
+    
+    def render(self, gestures: List[HandGesture] = None, objects: List[DetectedObject] = None):
+        """渲染AR场景"""
+        # 清空屏幕
+        self.screen.fill((0, 0, 0))
+        
+        # 绘制摄像头背景
+        self._draw_camera_background()
+        
+        # 绘制AR内容
+        self._draw_ar_content()
+        
+        # 绘制手部关键点
+        if gestures:
+            self._draw_hand_landmarks(gestures)
+        
+        # 绘制物体检测框
+        if objects:
+            self._draw_object_boxes(objects)
+        
+        # 更新显示
+        pygame.display.flip()
+    
+    def run_display_loop(self, update_callback: Callable = None):
+        """运行显示循环"""
+        self.running = True
+        clock = pygame.time.Clock()
+        
+        while self.running:
+            # 处理事件
+            for event in pygame.event.get():
+                if event.type == pygame.QUIT:
+                    self.running = False
+                elif event.type == pygame.KEYDOWN:
+                    if event.key == pygame.K_ESCAPE:
+                        self.running = False
+                    elif update_callback:
+                        update_callback("key_press", {"key": event.key})
+                elif event.type == pygame.MOUSEBUTTONDOWN and update_callback:
+                    update_callback("mouse_click", {"pos": event.pos, "button": event.button})
+            
+            # 调用更新回调
+            if update_callback:
+                update_callback("frame_update", {})
+            
+            # 限制帧率
+            clock.tick(self.config["system"]["fps_limit"])
+        
+        pygame.quit()
+    
+    def start_display_thread(self, update_callback: Callable = None):
+        """启动显示线程"""
+        self.display_thread = threading.Thread(
+            target=self.run_display_loop,
+            args=(update_callback,),
+            daemon=True
+        )
+        self.display_thread.start()
+    
+    def stop(self):
+        """停止显示"""
+        self.running = False
+        if self.display_thread:
+            self.display_thread.join(timeout=2.0)
+
+# ====================== 语音模块 ======================
+
+class VoiceInterface:
+    """语音接口模块"""
+    
+    def __init__(self, config: Dict[str, Any]):
+        self.config = config
+        self.audio_config = config["audio"]
+        self.logger = logging.getLogger("Voice")
+        
+        # 初始化语音识别
+        self.recognizer = sr.Recognizer()
+        self.microphone = sr.Microphone()
+        
+        # 初始化语音合成
+        self.tts_engine = pyttsx3.init()
+        self.tts_engine.setProperty('rate', self.audio_config["voice_speed"])
+        self.tts_engine.setProperty('volume', self.audio_config["voice_volume"])
+        
+        # 音频队列
+        self.audio_queue = queue.Queue()
+        self.is_listening = False
+        self.listening_thread = None
+        
+        # 语音命令处理器
+        self.command_handlers = {}
+        self._register_default_commands()
+    
+    def _register_default_commands(self):
+        """注册默认语音命令"""
+        self.register_command("help", self._handle_help_command)
+        self.register_command("stop", self._handle_stop_command)
+        self.register_command("what time is it", self._handle_time_command)
+        self.register_command("take a picture", self._handle_take_picture)
+    
+    def register_command(self, phrase: str, handler: Callable):
+        """注册语音命令"""
+        self.command_handlers[phrase.lower()] = handler
+    
+    def _handle_help_command(self):
+        """处理帮助命令"""
+        commands = list(self.command_handlers.keys())
+        return f"可用命令: {', '.join(commands)}"
+    
+    def _handle_stop_command(self):
+        """处理停止命令"""
+        return "停止语音识别"
+    
+    def _handle_time_command(self):
+        """处理时间命令"""
+        current_time = datetime.now().strftime("%H:%M:%S")
+        return f"当前时间是 {current_time}"
+    
+    def _handle_take_picture(self):
+        """处理拍照命令"""
+        return "拍照功能已触发"
+    
+    def speak(self, text: str):
+        """语音合成"""
+        def _speak():
+            self.tts_engine.say(text)
+            self.tts_engine.runAndWait()
+        
+        # 在新线程中播放语音，避免阻塞
+        threading.Thread(target=_speak, daemon=True).start()
+    
+    def start_listening(self, callback: Callable = None):
+        """开始语音监听"""
+        self.is_listening = True
+        
+        def _listen_loop():
+            with self.microphone as source:
+                # 调整环境噪音
+                self.recognizer.adjust_for_ambient_noise(source, duration=1)
+                
+                while self.is_listening:
+                    try:
+                        self.logger.info("正在监听语音...")
+                        audio = self.recognizer.listen(source, timeout=5, phrase_time_limit=10)
+                        
+                        # 识别语音
+                        text = self.recognizer.recognize_google(
+                            audio, 
+                            language=self.audio_config["speech_recognition_language"]
+                        )
+                        
+                        self.logger.info(f"识别到语音: {text}")
+                        
+                        # 处理语音命令
+                        response = self._process_speech(text)
+                        
+                        # 调用回调函数
+                        if callback:
+                            callback(text, response)
+                        
+                        # 语音回复
+                        if response:
+                            self.speak(response)
+                            
+                    except sr.WaitTimeoutError:
+                        continue
+                    except sr.UnknownValueError:
+                        self.logger.warning("无法识别语音")
+                    except sr.RequestError as e:
+                        self.logger.error(f"语音识别服务错误: {e}")
+                    except Exception as e:
+                        self.logger.error(f"语音处理错误: {e}")
+        
+        self.listening_thread = threading.Thread(target=_listen_loop, daemon=True)
+        self.listening_thread.start()
+    
+    def _process_speech(self, text: str) -> Optional[str]:
+        """处理语音文本"""
+        text_lower = text.lower()
+        
+        # 检查是否匹配已注册的命令
+        for phrase, handler in self.command_handlers.items():
+            if phrase in text_lower:
+                result = handler()
+                return result if isinstance(result, str) else "命令已执行"
+        
+        # 如果没有匹配的命令，返回默认响应
+        return f"你说: {text}"
+    
+    def stop_listening(self):
+        """停止语音监听"""
+        self.is_listening = False
+        if self.listening_thread:
+            self.listening_thread.join(timeout=2.0)
+
+# ====================== AI助手模块 ======================
+
+class AIAssistant:
+    """AI助手模块（集成OpenAI）"""
+    
+    def __init__(self, config: Dict[str, Any]):
+        self.config = config
+        self.openai_config = config["openai"]
+        
+        # 初始化OpenAI客户端
+        openai.api_key = self.openai_config["api_key"]
+        if not openai.api_key:
+            raise ValueError("OpenAI API密钥未设置")
+        
+        self.logger = logging.getLogger("AIAssistant")
+        
+        # 对话历史
+        self.conversation_history = deque(maxlen=10)
+        
+        # 上下文信息
+        self.context = {
+            "user_name": "用户",
+            "location": "未知",
+            "time": datetime.now().strftime("%Y-%m-%d %H:%M:%S"),
+            "objects_in_view": [],
+            "current_activity": "观察中"
+        }
+        
+        # 系统提示词
+        self.system_prompt = """你是一个AI眼镜助手，通过增强现实(AR)眼镜为用户提供帮助。
+        你可以看到用户看到的世界，识别物体，理解手势，并与用户进行自然对话。
+        
+        你的能力包括：
+        1. 物体识别和描述
+        2. 手势理解
+        3. 实时信息提供
+        4. 任务指导
+        5. 环境分析
+        
+        请保持回答简洁、有帮助，适合在AR眼镜上显示。"""
+    
+    def update_context(self, new_context: Dict[str, Any]):
+        """更新上下文信息"""
+        self.context.update(new_context)
+    
+    async def process_query(self, query: str, visual_context: List[str] = None) -> Dict[str, Any]:
+        """处理用户查询"""
+        try:
+            # 构建消息
+            messages = [
+                {"role": "system", "content": self.system_prompt},
+                *[{"role": msg["role"], "content": msg["content"]} for msg in self.conversation_history]
+            ]
+            
+            # 添加上下文信息
+            context_text = f"""
+            当前上下文：
+            - 时间：{self.context['time']}
+            - 位置：{self.context['location']}
+            - 当前活动：{self.context['current_activity']}
+            """
+            
+            if visual_context:
+                context_text += f"\n视觉场景中的物体：{', '.join(visual_context)}"
+            
+            user_message = {
+                "role": "user",
+                "content": f"{context_text}\n\n用户询问：{query}"
+            }
+            
+            messages.append(user_message)
+            
+            # 调用OpenAI API
+            response = await openai.ChatCompletion.acreate(
+                model=self.openai_config["model"],
+                messages=messages,
+                temperature=self.openai_config["temperature"],
+                max_tokens=self.openai_config["max_tokens"]
+            )
+            
+            # 获取响应
+            ai_response = response.choices[0].message.content
+            
+            # 更新对话历史
+            self.conversation_history.append(user_message)
+            self.conversation_history.append({
+                "role": "assistant",
+                "content": ai_response
+            })
+            
+            # 解析响应中的AR内容指令
+            ar_instructions = self._parse_ar_instructions(ai_response)
+            
+            return {
+                "text_response": ai_response,
+                "ar_instructions": ar_instructions,
+                "should_speak": len(ai_response) < 100  # 简短响应才语音播报
+            }
+            
+        except Exception as e:
+            self.logger.error(f"AI处理错误: {e}")
+            return {
+                "text_response": f"抱歉，处理请求时出现错误: {str(e)}",
+                "ar_instructions": [],
+                "should_speak": False
+            }
+    
+    def _parse_ar_instructions(self, response: str) -> List[Dict[str, Any]]:
+        """解析AR显示指令"""
+        instructions = []
+        
+        # 简单解析：查找可能需要在AR中显示的信息
+        import re
+        
+        # 查找需要高亮显示的信息
+        important_info = re.findall(r'【(.*?)】|"(.*?)"', response)
+        for match in important_info:
+            text = match[0] if match[0] else match[1]
+            if text and len(text) > 3:
+                instructions.append({
+                    "type": "highlight",
+                    "text": text,
+                    "position": "center"
+                })
+        
+        # 查找数值信息
+        numbers = re.findall(r'\d+\.?\d*', response)
+        if numbers:
+            instructions.append({
+                "type": "numeric_display",
+                "values": numbers[:3]  # 只显示前3个数值
+            })
+        
+        # 如果响应包含物体描述，创建物体标记
+        object_keywords = ["物体", "东西", "物品", "设备", "工具", "建筑", "车辆"]
+        for keyword in object_keywords:
+            if keyword in response:
+                instructions.append({
+                    "type": "object_marker",
+                    "keyword": keyword
+                })
+                break
+        
+        return instructions
+    
+    async def analyze_scene(self, objects: List[DetectedObject], gestures: List[HandGesture]) -> Dict[str, Any]:
+        """分析场景"""
+        try:
+            # 构建场景描述
+            scene_description = "视觉场景分析：\n"
+            
+            if objects:
+                scene_description += f"检测到 {len(objects)} 个物体："
+                for obj in objects[:5]:  # 只分析前5个物体
+                    scene_description += f"\n- {obj.label} (置信度: {obj.confidence:.2f})"
+            
+            if gestures:
+                scene_description += f"\n\n检测到 {len(gestures)} 个手势："
+                for gesture in gestures:
+                    scene_description += f"\n- {gesture.hand_type}手: {gesture.gesture.value}"
+            
+            # 调用AI分析
+            messages = [
+                {"role": "system", "content": self.system_prompt},
+                {"role": "user", "content": f"请分析以下场景并给出建议：\n{scene_description}"}
+            ]
+            
+            response = await openai.ChatCompletion.acreate(
+                model=self.openai_config["model"],
+                messages=messages,
+                temperature=0.5,
+                max_tokens=300
+            )
+            
+            analysis = response.choices[0].message.content
+            
+            return {
+                "scene_analysis": analysis,
+                "object_count": len(objects),
+                "gesture_count": len(gestures),
+                "timestamp": datetime.now().isoformat()
+            }
+            
+        except Exception as e:
+            self.logger.error(f"场景分析错误: {e}")
+            return {
+                "scene_analysis": "场景分析暂时不可用",
+                "object_count": len(objects),
+                "gesture_count": len(gestures),
+                "error": str(e)
+            }
+
+# ====================== 主AI眼镜系统 ======================
+
+class AIGlassesSystem:
+    """AI眼镜主系统"""
+    
+    def __init__(self, config_path: str = None):
+        # 加载配置
+        self.config = Config.load_config()
+        if config_path and os.path.exists(config_path):
+            with open(config_path, 'r') as f:
+                custom_config = json.load(f)
+                self._deep_update(self.config, custom_config)
+        
+        # 设置日志
+        self._setup_logging()
+        
+        # 初始化模块
+        self.logger = logging.getLogger("AIGlasses")
+        self.cv_module = ComputerVision(self.config)
+        self.ar_display = ARDisplay(self.config)
+        self.voice_interface = VoiceInterface(self.config)
+        self.ai_assistant = AIAssistant(self.config)
+        
+        # 状态管理
+        self.is_running = False
+        self.camera_thread = None
+        self.processing_thread = None
+        
+        # 数据缓冲区
+        self.current_frame = None
+        self.current_gestures = []
+        self.current_objects = []
+        self.current_gaze = None
+        
+        # 交互状态
+        self.interaction_mode = "normal"  # normal, command, camera, etc.
+        self.last_interaction_time = time.time()
+        
+        # AR内容管理
+        self.ar_content_counter = 0
+        
+        # 注册语音命令
+        self._register_voice_commands()
+    
+    def _setup_logging(self):
+        """设置日志系统"""
+        log_level = getattr(logging, self.config["system"]["log_level"])
+        
+        logging.basicConfig(
+            level=log_level,
+            format='%(asctime)s - %(name)s - %(levelname)s - %(message)s',
+            handlers=[
+                logging.StreamHandler(),
+                logging.FileHandler('ai_glasses.log') if self.config["system"]["save_logs"] else None
+            ]
+        )
+    
+    def _deep_update(self, original: Dict, update: Dict):
+        """深度更新字典"""
+        for key, value in update.items():
+            if key in original and isinstance(original[key], dict) and isinstance(value, dict):
+                self._deep_update(original[key], value)
+            else:
+                original[key] = value
+    
+    def _register_voice_commands(self):
+        """注册语音命令"""
+        self.voice_interface.register_command("open menu", self._voice_open_menu)
+        self.voice_interface.register_command("close menu", self._voice_close_menu)
+        self.voice_interface.register_command("识别物体", self._voice_identify_objects)
+        self.voice_interface.register_command("这是什么", self._voice_identify_objects)
+        self.voice_interface.register_command("拍张照片", self._voice_take_photo)
+        self.voice_interface.register_command("记录一下", self._voice_record_note)
+        self.voice_interface.register_command("帮助", self._voice_show_help)
+        self.voice_interface.register_command("切换模式", self._voice_switch_mode)
+    
+    def _voice_open_menu(self):
+        """语音命令：打开菜单"""
+        self._show_ar_menu()
+        return "已打开菜单"
+    
+    def _voice_close_menu(self):
+        """语音命令：关闭菜单"""
+        self.ar_display.clear_content()
+        return "已关闭菜单"
+    
+    def _voice_identify_objects(self):
+        """语音命令：识别物体"""
+        if self.current_objects:
+            objects_desc = ", ".join([obj.label for obj in self.current_objects[:3]])
+            return f"识别到: {objects_desc}"
+        else:
+            return "未识别到物体"
+    
+    def _voice_take_photo(self):
+        """语音命令：拍照"""
+        if self.current_frame is not None:
+            timestamp = datetime.now().strftime("%Y%m%d_%H%M%S")
+            filename = f"photo_{timestamp}.jpg"
+            cv2.imwrite(filename, self.current_frame)
+            
+            # 显示拍照提示
+            self._show_notification(f"已拍照: {filename}", "success")
+            return f"照片已保存为 {filename}"
+        else:
+            return "无法拍照，摄像头未就绪"
+    
+    def _voice_record_note(self):
+        """语音命令：记录笔记"""
+        self._show_notification("请说出要记录的内容", "info")
+        # 这里应该启动语音记录模式
+        return "准备记录笔记"
+    
+    def _voice_show_help(self):
+        """语音命令：显示帮助"""
+        help_text = """
+        可用语音命令：
+        - 打开菜单 / 关闭菜单
+        - 识别物体 / 这是什么
+        - 拍张照片
+        - 记录一下
+        - 帮助
+        - 切换模式
+        
+        手势控制：
+        - 张开手掌：选择
+        - 握拳：取消
+        - 大拇指向上：确认
+        - 指向：选择项目
+        """
+        
+        self._show_info_card("帮助", help_text)
+        return "已显示帮助信息"
+    
+    def _voice_switch_mode(self):
+        """语音命令：切换模式"""
+        modes = ["普通模式", "导航模式", "学习模式", "工作模式"]
+        current_idx = ["normal", "navigation", "learning", "working"].index(self.interaction_mode)
+        next_idx = (current_idx + 1) % len(modes)
+        self.interaction_mode = ["normal", "navigation", "learning", "working"][next_idx]
+        
+        return f"已切换到{modes[next_idx]}"
+    
+    def _camera_capture_loop(self):
+        """摄像头捕获循环"""
+        camera_config = self.config["camera"]
+        
+        # 打开摄像头
+        cap = cv2.VideoCapture(camera_config["index"])
+        cap.set(cv2.CAP_PROP_FRAME_WIDTH, camera_config["width"])
+        cap.set(cv2.CAP_PROP_FRAME_HEIGHT, camera_config["height"])
+        cap.set(cv2.CAP_PROP_FPS, camera_config["fps"])
+        
+        if not cap.isOpened():
+            self.logger.error("无法打开摄像头")
+            return
+        
+        self.logger.info("摄像头已启动")
+        
+        while self.is_running:
+            ret, frame = cap.read()
+            if not ret:
+                self.logger.error("无法读取摄像头帧")
+                time.sleep(0.1)
+                continue
+            
+            # 更新当前帧
+            self.current_frame = frame
+            
+            # 更新AR显示
+            self.ar_display.update_camera_frame(frame)
+            
+            # 处理帧
+            self._process_frame(frame)
+            
+            # 控制帧率
+            time.sleep(1.0 / camera_config["fps"])
+        
+        # 释放摄像头
+        cap.release()
+        self.logger.info("摄像头已关闭")
+    
+    def _process_frame(self, frame: np.ndarray):
+        """处理摄像头帧"""
+        # 检测手势
+        gestures = self.cv_module.detect_hands(frame)
+        self.current_gestures = gestures
+        
+        # 检测物体
+        objects = self.cv_module.detect_objects(frame)
+        self.current_objects = objects
+        
+        # 检测视线
+        gaze = self.cv_module.track_eye_gaze(frame)
+        self.current_gaze = gaze
+        
+        # 检测姿态（可选，性能考虑）
+        if self.interaction_mode == "navigation":
+            pose_info = self.cv_module.detect_pose(frame)
+            if pose_info and "is_walking" in pose_info and pose_info["is_walking"]:
+                self._show_notification("检测到行走，请注意安全", "warning")
+        
+        # 处理手势交互
+        self._handle_gesture_interaction(gestures)
+        
+        # 更新AI助手上下文
+        object_labels = [obj.label for obj in objects[:5]]
+        self.ai_assistant.update_context({
+            "objects_in_view": object_labels,
+            "time": datetime.now().strftime("%H:%M:%S")
+        })
+    
+    def _handle_gesture_interaction(self, gestures: List[HandGesture]):
+        """处理手势交互"""
+        for gesture in gestures:
+            if gesture.gesture == GestureType.OPEN_PALM:
+                # 张开手掌：显示菜单或选择
+                self.last_interaction_time = time.time()
+                
+                if self.interaction_mode == "normal":
+                    self._show_ar_menu()
+                elif "selected_item" in self._get_current_menu_state():
+                    self._select_menu_item()
+            
+            elif gesture.gesture == GestureType.CLOSED_FIST:
+                # 握拳：取消或关闭
+                self.last_interaction_time = time.time()
+                self.ar_display.clear_content()
+            
+            elif gesture.gesture == GestureType.THUMBS_UP:
+                # 大拇指向上：确认
+                self.last_interaction_time = time.time()
+                self._show_notification("已确认", "success")
+            
+            elif gesture.gesture == GestureType.POINTING:
+                # 指向：选择项目
+                self.last_interaction_time = time.time()
+                if gesture.landmarks:
+                    # 获取指尖位置
+                    index_tip = gesture.landmarks[8]
+                    self._handle_pointing_selection(index_tip)
+    
+    def _handle_pointing_selection(self, point: Tuple[int, int]):
+        """处理指向选择"""
+        # 这里应该实现更精确的AR内容选择
+        # 简化的实现：选择最近的AR内容
+        if self.ar_display.ar_contents:
+            # 计算距离
+            distances = []
+            for content in self.ar_display.ar_contents:
+                if content.interactive:
+                    content_center = (
+                        content.position[0] + content.size[0] // 2,
+                        content.position[1] + content.size[1] // 2
+                    )
+                    dist = ((point[0] - content_center[0]) ** 2 + 
+                           (point[1] - content_center[1]) ** 2) ** 0.5
+                    distances.append((dist, content))
+            
+            if distances:
+                distances.sort(key=lambda x: x[0])
+                nearest_dist, nearest_content = distances[0]
+                
+                if nearest_dist < 100:  # 阈值
+                    # 高亮选中的内容
+                    self._highlight_content(nearest_content.id)
+    
+    def _show_ar_menu(self):
+        """显示AR菜单"""
+        menu_items = [
+            "物体识别",
+            "场景分析",
+            "拍照记录",
+            "语音笔记",
+            "导航模式",
+            "设置",
+            "帮助"
+        ]
+        
+        menu_content = ARContent(
+            id=f"menu_{self.ar_content_counter}",
+            type=ARContentType.MENU,
+            position=(50, 100),
+            size=(300, 400),
+            content=menu_items,
+            metadata={"selected": 0},
+            interactive=True
+        )
+        
+        self.ar_content_counter += 1
+        self.ar_display.add_content(menu_content)
+    
+    def _get_current_menu_state(self) -> Dict[str, Any]:
+        """获取当前菜单状态"""
+        for content in self.ar_display.ar_contents:
+            if content.type == ARContentType.MENU:
+                return content.metadata
+        return {}
+    
+    def _select_menu_item(self):
+        """选择菜单项"""
+        menu_state = self._get_current_menu_state()
+        if "selected" in menu_state:
+            selected_idx = menu_state["selected"]
+            
+            # 获取菜单项
+            for content in self.ar_display.ar_contents:
+                if content.type == ARContentType.MENU and isinstance(content.content, list):
+                    if 0 <= selected_idx < len(content.content):
+                        item = content.content[selected_idx]
+                        self._execute_menu_command(item)
+                        break
+    
+    def _execute_menu_command(self, command: str):
+        """执行菜单命令"""
+        if command == "物体识别":
+            self._identify_objects_command()
+        elif command == "场景分析":
+            self._analyze_scene_command()
+        elif command == "拍照记录":
+            self._voice_take_photo()
+        elif command == "语音笔记":
+            self._voice_record_note()
+        elif command == "导航模式":
+            self._voice_switch_mode()
+        elif command == "帮助":
+            self._voice_show_help()
+        elif command == "设置":
+            self._show_settings()
+    
+    def _identify_objects_command(self):
+        """物体识别命令"""
+        if self.current_objects:
+            objects_desc = "\n".join([f"- {obj.label} ({obj.confidence:.2f})" 
+                                     for obj in self.current_objects[:5]])
+            self._show_info_card("识别结果", objects_desc)
+        else:
+            self._show_notification("未识别到物体", "info")
+    
+    def _analyze_scene_command(self):
+        """场景分析命令"""
+        async def analyze():
+            result = await self.ai_assistant.analyze_scene(
+                self.current_objects,
+                self.current_gestures
+            )
+            self._show_info_card("场景分析", result["scene_analysis"])
+        
+        # 在新线程中运行异步函数
+        threading.Thread(target=lambda: asyncio.run(analyze()), daemon=True).start()
+    
+    def _show_settings(self):
+        """显示设置"""
+        settings_content = ARContent(
+            id=f"settings_{self.ar_content_counter}",
+            type=ARContentType.INFO_CARD,
+            position=(400, 100),
+            size=(400, 300),
+            content="系统设置\n\n1. 显示亮度\n2. 语音设置\n3. 手势灵敏度\n4. AI模型",
+            metadata={"title": "系统设置"},
+            interactive=True
+        )
+        
+        self.ar_content_counter += 1
+        self.ar_display.add_content(settings_content)
+    
+    def _show_notification(self, message: str, notification_type: str = "info"):
+        """显示通知"""
+        notification = ARContent(
+            id=f"notification_{self.ar_content_counter}",
+            type=ARContentType.NOTIFICATION,
+            position=(50, self.config["display"]["height"] - 100),
+            size=(400, 60),
+            content=message,
+            metadata={"type": notification_type, "icon": notification_type},
+            duration=3.0
+        )
+        
+        self.ar_content_counter += 1
+        self.ar_display.add_content(notification)
+    
+    def _show_info_card(self, title: str, content: str):
+        """显示信息卡片"""
+        info_card = ARContent(
+            id=f"info_{self.ar_content_counter}",
+            type=ARContentType.INFO_CARD,
+            position=(self.config["display"]["width"] - 450, 100),
+            size=(400, 300),
+            content=content,
+            metadata={"title": title},
+            duration=10.0
+        )
+        
+        self.ar_content_counter += 1
+        self.ar_display.add_content(info_card)
+    
+    def _highlight_content(self, content_id: str):
+        """高亮AR内容"""
+        # 在实际应用中，这里应该修改AR内容的样式
+        self._show_notification(f"选中内容: {content_id}", "info")
+    
+    def _voice_callback(self, speech_text: str, response: str):
+        """语音回调函数"""
+        self.logger.info(f"语音输入: {speech_text}")
+        self.logger.info(f"语音响应: {response}")
+        
+        # 在AR中显示语音输入
+        speech_content = ARContent(
+            id=f"speech_{self.ar_content_counter}",
+            type=ARContentType.TEXT,
+            position=(50, 50),
+            size=(400, 30),
+            content=f"语音: {speech_text}",
+            duration=5.0
+        )
+        
+        self.ar_content_counter += 1
+        self.ar_display.add_content(speech_content)
+    
+    def _display_update_callback(self, event_type: str, data: Dict[str, Any]):
+        """显示更新回调"""
+        if event_type == "frame_update":
+            # 更新AR显示
+            self.ar_display.render(self.current_gestures, self.current_objects)
+    
+    def start(self):
+        """启动AI眼镜系统"""
+        if self.is_running:
+            self.logger.warning("系统已经在运行")
+            return
+        
+        self.logger.info("启动AI眼镜系统...")
+        self.is_running = True
+        
+        # 启动摄像头线程
+        self.camera_thread = threading.Thread(target=self._camera_capture_loop, daemon=True)
+        self.camera_thread.start()
+        
+        # 启动语音接口
+        self.voice_interface.start_listening(self._voice_callback)
+        
+        # 启动AR显示
+        self.ar_display.start_display_thread(self._display_update_callback)
+        
+        # 显示欢迎信息
+        self._show_notification("AI眼镜系统已启动", "success")
+        self.voice_interface.speak("AI眼镜系统已启动，欢迎使用")
+        
+        self.logger.info("AI眼镜系统启动完成")
+    
+    def stop(self):
+        """停止AI眼镜系统"""
+        self.logger.info("正在停止AI眼镜系统...")
+        self.is_running = False
+        
+        # 停止摄像头线程
+        if self.camera_thread:
+            self.camera_thread.join(timeout=2.0)
+        
+        # 停止语音接口
+        self.voice_interface.stop_listening()
+        
+        # 停止AR显示
+        self.ar_display.stop()
+        
+        # 释放计算机视觉资源
+        self.cv_module.release()
+        
+        self.logger.info("AI眼镜系统已停止")
+    
+    def run(self):
+        """运行主循环"""
+        try:
+            self.start()
+            
+            # 保持主线程运行
+            while self.is_running:
+                # 处理用户输入（例如键盘命令）
+                self._handle_keyboard_input()
+                time.sleep(0.1)
+                
+        except KeyboardInterrupt:
+            self.logger.info("收到停止信号")
+        finally:
+            self.stop()
+    
+    def _handle_keyboard_input(self):
+        """处理键盘输入（用于调试）"""
+        # 这里可以添加键盘控制功能
+        pass
+
+# ====================== 使用示例 ======================
+
+def main():
+    """主函数"""
+    print("🤖 AI智能眼镜系统")
+    print("=" * 50)
+    
+    # 检查环境变量
+    if not os.getenv("OPENAI_API_KEY"):
+        print("⚠️  警告: OPENAI_API_KEY环境变量未设置")
+        print("   语音助手功能将受限")
+    
+    # 创建配置（可选从文件加载）
+    config = Config.load_config()
+    
+    # 创建AI眼镜系统
+    glasses = AIGlassesSystem()
+    
+    try:
+        # 运行系统
+        glasses.run()
+    except Exception as e:
+        logging.error(f"系统运行错误: {e}")
+        glasses.stop()
+
+if __name__ == "__main__":
+    main()
